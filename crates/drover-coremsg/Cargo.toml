@@ -1,0 +1,13 @@
+[package]
+name = "drover-coremsg"
+version = "0.1.0"
+edition = "2021"
+description = "Discord Drover CoreMessaging.dll carrier for the Phoenix (Rust) client"
+
+[lib]
+name = "CoreMessaging"
+crate-type = ["cdylib"]
+
+[dependencies]
+drover-core = { path = "../drover-core" }
+drover-hooks = { path = "../drover-hooks" }

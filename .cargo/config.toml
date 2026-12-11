@@ -1,0 +1,6 @@
+# Dynamic MSVC CRT: link VCRUNTIME140/MSVCP140 from the system instead
+# of embedding the static CRT (~100-150 KB saved per carrier DLL).
+# Windows always ships these; Discord processes load them anyway.
+# MinHook C objects get the matching /MD flag in drover-hooks/build.rs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=-crt-static"]

@@ -1,0 +1,5 @@
+[package]
+name = "drover-core"
+version = "0.1.0"
+edition = "2021"
+description = "Shared logic for Discord Drover (proxy parsing, config, Discord folder discovery)"

@@ -1,0 +1,13 @@
+[package]
+name = "drover-dll"
+version = "0.1.0"
+edition = "2021"
+description = "Discord Drover version.dll proxy DLL (Electron client)"
+
+[lib]
+name = "version"
+crate-type = ["cdylib"]
+
+[dependencies]
+drover-core = { path = "../drover-core" }
+drover-hooks = { path = "../drover-hooks" }

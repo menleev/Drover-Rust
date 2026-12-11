@@ -1,0 +1,26 @@
+/target/
+**/*.log
+backups/
+dist-release/
+staging/
+.codegraph/
+*.tmp
+*.drover-bak
+*.drover-proxy.dll
+# Launcher (fallback injector/patcher) — kept locally, not committed
+tools/drover-launch/
+drover-launch.exe
+# Local OpenCode MCP config (machine-specific absolute paths)
+opencode.jsonc
+# Build artifacts (CI builds these from source; never commit binaries)
+*.dll
+*.exe
+*.pdb
+*.exp
+*.lib
+# zword analysis store if ever created in-tree
+.zword/
+# Vendored MinHook is committed as plain files, not a nested repo
+third_party/minhook/.git/
+# Local archive of retired/experimental material (never shipped)
+_local_archive/

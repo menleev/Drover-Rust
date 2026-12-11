@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/drover-core",
+    "crates/drover-hooks",
+    "crates/drover-dll",
+    "crates/drover-coremsg",
+]
+# Local-only tools live under tools/ but are not workspace members
+# and are not shipped (see .gitignore).
+exclude = ["tools/drover-launch"]
+
+[profile.release]
+opt-level = 2
+debug = false
+# Size tuning (carriers are sideloaded DLLs; every byte is duplicated
+# per carrier): fat LTO + single codegen unit + stripped symbols.
+# Panic mode stays unwind on purpose — carrier DllMain and the tunnel
+# handshake rely on catch_unwind to never take down the host process.
+lto = true
+codegen-units = 1
+strip = "symbols"
+incremental = false
