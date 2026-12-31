@@ -1,8 +1,8 @@
 # Discord Drover
 
-Makes the Windows Discord app use your HTTP/SOCKS5 proxy, and unblocks voice chat UDP on restrictive networks. No drivers, no system-wide changes, works per-process. Rust rewrite, verified live against Electron Discord 1.0.9273 and Phoenix 2.0.101321 (x64).
+Makes the Windows Discord app use your HTTP/SOCKS5 proxy, and unblocks voice chat UDP on restrictive networks. No drivers and no system-wide changes — works per-process only. Rust rewrite, verified live against Electron Discord 1.0.9273/1.0.9274 and Phoenix 2.0.101321 (x64).
 
-## Quick start (the dumb-user edition)
+## Quick start
 
 **Ordinary Discord (Stable):**
 
@@ -15,7 +15,7 @@ Makes the Windows Discord app use your HTTP/SOCKS5 proxy, and unblocks voice cha
 
 1. Quit Discord.
 2. Copy `CoreMessaging.dll`, `drover.ini` and `drover-packet.bin` into `%LOCALAPPDATA%\Discord\phoenix-<version>\`. Set your proxy in `drover.ini`. (The `CoreMessaging.dll` carrier loads in the Phoenix main process at startup; Discord updates never overwrite it because Discord does not ship that file name.)
-4. Launch `Discord.exe` as usual. Done.
+3. Launch `Discord.exe` as usual. Done.
 
 No launchers or injectors needed. `drover-packet.bin` is the voice-unlock packet: without it, voice may not connect on restrictive networks (if the file gets lost, the app recreates the default one at startup).
 
@@ -38,13 +38,14 @@ In the `phoenix-<version>` folder place `CoreMessaging.dll`, `drover.ini` and (o
 proxy = socks5://127.0.0.1:2080
 ```
 
-`proxy` formats: `http://[login:pass@]host:port`, `socks5://host:port`, `socks4://[login@]host:port`, or empty = Direct mode (no proxy, voice trick still on). HTTP auth works; SOCKS auth works for tunnelled/bridge traffic (Chromium's own socks5 flag cannot carry credentials). Wrap a value in double quotes to keep it literal (e.g. a password containing ` ;`).
+`proxy` formats: `http://[login:pass@]host:port`, `socks5://host:port`, `socks4://[login@]host:port`, `socks4a://[login@]host:port`, or empty = Direct mode (no proxy, voice trick still on). TLS-to-proxy (`https://`) is rejected instead of downgrading to plaintext HTTP. HTTP auth works; SOCKS auth works for tunnelled/bridge traffic (Chromium's own socks5 flag cannot carry credentials). Wrap a value in double quotes to keep it literal (e.g. a password containing ` ;`).
 
 Uninstall: quit Discord, delete `version.dll`, `drover.ini`, `drover-packet.bin` from the `app-*` folder(s). For Phoenix delete `CoreMessaging.dll`, `drover.ini`, `drover-packet.bin` from the `phoenix-*` folder.
 
 ## Options in drover.ini
 
 - `logs = true` — write `drover-<pid>.log` next to `Discord.exe` (one per Discord process), truncated on every launch. Absent/`false` (default) = logging fully off: nothing written or counted. A path value (`logs = C:\path\file.log`) logs there instead.
+- `on_proxy_error = block` — what to do when `proxy` is set but its host cannot be resolved: `block` (default) fails the connection instead of leaking traffic direct; `direct` restores fail-open.
 - `voice_packet_len = 74`, `voice_prefix_delay_ms = 50`, `voice_port_min = 19250`, `voice_port_max = 19600` — optional tuning for the voice UDP prefix (first-packet size / delay ms / trigger port range); only needed if a Discord update changes its first voice packet or voice-server ports.
 
 ## How it works
@@ -64,12 +65,11 @@ Uninstall: quit Discord, delete `version.dll`, `drover.ini`, `drover-packet.bin`
 Needs Rust (MSVC target) and Visual Studio 2022 Build Tools.
 
 ```powershell
-.\build.ps1 test -p drover-core           # unit tests
-.\build.ps1 build --release -p drover-dll # -> target\release\version.dll
-.\build.ps1 build --release -p drover-coremsg    # Phoenix CoreMessaging.dll carrier
+.\build.ps1 test --workspace                              # unit tests
+.\build.ps1 build --release -p drover-dll -p drover-coremsg # -> version.dll, CoreMessaging.dll
 ```
 
-CI (`.github/workflows/build.yml`) runs format check + tests + builds on every push/PR and publishes `version.dll`, `CoreMessaging.dll`, `drover.ini`, `drover-packet.bin` plus a `drover-<tag>.zip` archive containing all four, as a release on `v*` tags.
+CI (`.github/workflows/build.yml`) runs format check, clippy, workspace tests, export checks, and builds on every push/PR, and publishes `drover-discord-stable-<tag>.zip`, `drover-discord-phoenix-<tag>.zip`, `drover-<tag>.zip`, and `SHA256SUMS.txt` on `v*` tags.
 
 ## Limits
 
@@ -79,4 +79,4 @@ CI (`.github/workflows/build.yml`) runs format check + tests + builds on every p
 
 ## Layout
 
-`crates/drover-core` (proxy/config/folder discovery) · `crates/drover-hooks` (shared interception core: socket tunnels, env/cmdline hooks, voice UDP trigger, same-client deployment planting, updater env inheritance) · carriers: `crates/drover-dll` (`version.dll`, Electron), `crates/drover-coremsg` (`CoreMessaging.dll`, Phoenix main) · `third_party/minhook` (vendored hooking library, built via cc) · `dist/` (release payloads: sample ini + packet)
+`crates/drover-core` (proxy/config/folder discovery) · `crates/drover-hooks` (shared interception core: socket tunnels, env/cmdline hooks, voice UDP trigger, same-client deployment planting, updater env inheritance) · carriers: `crates/drover-dll` (`version.dll`, Electron), `crates/drover-coremsg` (`CoreMessaging.dll`, Phoenix main) · `third_party/minhook` (vendored hooking library, built via cc) · `dist/` (sample `drover.ini` + `drover-packet.bin`)

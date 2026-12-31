@@ -48,10 +48,11 @@ type CoreMsgFn = unsafe extern "system" fn(
     usize,
     usize,
     usize,
-) -> i32;
+) -> usize;
 
-const E_FAIL: i32 = -2147_483_647; // 0x80004005
+const E_FAIL: usize = 0x8000_4005u32 as i32 as isize as usize;
 
+#[allow(clippy::too_many_arguments)]
 fn call_coremsg_real(
     index: usize,
     a0: usize,
@@ -66,7 +67,7 @@ fn call_coremsg_real(
     a9: usize,
     a10: usize,
     a11: usize,
-) -> i32 {
+) -> usize {
     let addr = REAL_COREMSG_FNS[index].load(Ordering::Relaxed);
     if addr == 0 {
         return E_FAIL;
@@ -80,6 +81,9 @@ fn call_coremsg_real(
 
 fn load_real_coremsg() {
     let module = w::load_system_dll("CoreMessaging.dll");
+    if module.is_null() {
+        return;
+    }
     for (i, name) in COREMSG_EXPORT_NAMES.iter().enumerate() {
         let addr = w::proc_address(module, name);
         REAL_COREMSG_FNS[i].store(addr as usize, Ordering::Relaxed);
@@ -87,11 +91,14 @@ fn load_real_coremsg() {
 }
 
 #[no_mangle]
-pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
+pub extern "system" fn DllMain(module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
+        // Phoenix loads this carrier with LoadLibraryW; pin it so a
+        // FreeLibrary cannot unmap the code our detours jump to.
+        w::pin_self_module(module);
         load_real_coremsg();
-        if let Err(e) = std::panic::catch_unwind(|| hooks::install()) {
+        if let Err(e) = std::panic::catch_unwind(hooks::install) {
             let msg = if let Some(s) = e.downcast_ref::<&str>() {
                 s.to_string()
             } else if let Some(s) = e.downcast_ref::<String>() {

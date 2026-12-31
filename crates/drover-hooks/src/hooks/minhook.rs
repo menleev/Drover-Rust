@@ -67,7 +67,6 @@ type WsaConnectFn = unsafe extern "system" fn(
     *mut c_void,
     *mut c_void,
     *mut c_void,
-    *mut c_void,
 ) -> i32;
 type ConnectExFn =
     unsafe extern "system" fn(usize, *const u8, i32, *const u8, u32, *mut u32, *mut c_void) -> i32;
@@ -114,6 +113,34 @@ type CreateProcessFn = unsafe extern "system" fn(
     *const c_void,
     *mut c_void,
 ) -> i32;
+type MoveFileExFn = unsafe extern "system" fn(*const u16, *const u16, u32) -> i32;
+type ReplaceFileFn = unsafe extern "system" fn(
+    *const u16,
+    *const u16,
+    *const u16,
+    u32,
+    *mut c_void,
+    *mut c_void,
+) -> i32;
+
+#[repr(C)]
+struct WinHttpCurrentUserIeProxyConfig {
+    f_auto_detect: i32,
+    lpsz_auto_config_url: *mut u16,
+    lpsz_proxy: *mut u16,
+    lpsz_proxy_bypass: *mut u16,
+}
+
+type WinHttpGetIEProxyConfigFn =
+    unsafe extern "system" fn(*mut WinHttpCurrentUserIeProxyConfig) -> i32;
+type RegQueryValueExWFn = unsafe extern "system" fn(
+    *mut c_void,
+    *const u16,
+    *mut u32,
+    *mut u32,
+    *mut u8,
+    *mut u32,
+) -> i32;
 
 static REAL_SOCKET: AtomicUsize = AtomicUsize::new(0);
 static REAL_WSA_SOCKET_W: AtomicUsize = AtomicUsize::new(0);
@@ -121,7 +148,6 @@ static REAL_WSA_SOCKET_A: AtomicUsize = AtomicUsize::new(0);
 static REAL_CLOSE_SOCKET: AtomicUsize = AtomicUsize::new(0);
 static REAL_SEND: AtomicUsize = AtomicUsize::new(0);
 static REAL_RECV: AtomicUsize = AtomicUsize::new(0);
-static REAL_SENDTO: AtomicUsize = AtomicUsize::new(0);
 static REAL_WSA_SEND: AtomicUsize = AtomicUsize::new(0);
 static REAL_WSA_SEND_TO: AtomicUsize = AtomicUsize::new(0);
 static REAL_CONNECT: AtomicUsize = AtomicUsize::new(0);
@@ -136,6 +162,10 @@ static CONNECTEX_SUBSTITUTED: AtomicBool = AtomicBool::new(false);
 static REAL_GET_CMDLINE: AtomicUsize = AtomicUsize::new(0);
 static REAL_GET_ENV: AtomicUsize = AtomicUsize::new(0);
 static REAL_CREATE_PROCESS: AtomicUsize = AtomicUsize::new(0);
+static REAL_MOVE_FILE_EX_W: AtomicUsize = AtomicUsize::new(0);
+static REAL_REPLACE_FILE_W: AtomicUsize = AtomicUsize::new(0);
+static REAL_WINHTTP_IE_PROXY: AtomicUsize = AtomicUsize::new(0);
+static REAL_REG_QUERY_VALUE_EX_W: AtomicUsize = AtomicUsize::new(0);
 
 static HITS_SOCKET: AtomicU64 = AtomicU64::new(0);
 static HITS_WSA_SEND: AtomicU64 = AtomicU64::new(0);

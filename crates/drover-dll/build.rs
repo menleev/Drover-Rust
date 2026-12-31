@@ -8,5 +8,5 @@ fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let def = manifest_dir.join("version.def");
     println!("cargo:rerun-if-changed={}", def.display());
-    println!("cargo:rustc-link-arg=/DEF:{}", def.display());
+    println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def.display());
 }

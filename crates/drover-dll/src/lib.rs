@@ -10,19 +10,22 @@
 mod exports;
 
 use drover_hooks::hooks;
+use drover_hooks::winapi as w;
 
 #[no_mangle]
 pub extern "system" fn DllMain(
-    _module: *mut std::ffi::c_void,
+    module: *mut std::ffi::c_void,
     reason: u32,
     _reserved: *mut std::ffi::c_void,
 ) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
+        // Never let the module unload while our detours are live.
+        w::pin_self_module(module);
         // Parity with the Delphi library init block (which also did its
         // work under the loader lock). A panic must never unwind into
         // the host process.
-        if let Err(e) = std::panic::catch_unwind(|| hooks::install()) {
+        if let Err(e) = std::panic::catch_unwind(hooks::install) {
             let msg = if let Some(s) = e.downcast_ref::<&str>() {
                 s.to_string()
             } else if let Some(s) = e.downcast_ref::<String>() {

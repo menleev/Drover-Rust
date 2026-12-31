@@ -16,3 +16,6 @@ include!("env.rs");
 include!("process.rs");
 include!("tunnels.rs");
 include!("install.rs");
+
+#[cfg(test)]
+mod tests;

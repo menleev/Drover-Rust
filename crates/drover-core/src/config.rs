@@ -15,17 +15,9 @@ pub const PACKET_FILENAME: &str = "drover-packet.bin";
 /// manifest — the updater never overwrites it).
 pub const COREMSG_FILENAME: &str = "CoreMessaging.dll";
 
-/// Default `drover.ini` written when the file is missing next to the
-/// exe (e.g. the installer removed it). Mirrors `dist/drover.ini`.
-/// Deliberately NOT restored by copying a sibling folder's ini: files
-/// from other install folders are untrusted input here (a tampered
-/// ini could silently redirect all traffic; a tampered DLL would be
-/// code execution). The embedded template is the only source.
-/// Default voice-bypass packet written when `drover-packet.bin` is
-/// missing next to the exe. Byte-identical to `dist/drover-packet.bin`.
-/// (A captured packet cannot be derived, and copying one from a
-/// sibling folder would trust files outside our own install dir —
-/// an embedded constant has no such trust problem.)
+/// Default voice-bypass packet written when no packet file is found in the
+/// active folder, temp backup, or sibling folders. Byte-identical to
+/// `dist/drover-packet.bin`.
 pub const DEFAULT_PACKET_TEMPLATE: &[u8] = &[
     0x00, 0x01, 0x00, 0x50, 0x21, 0x12, 0xA4, 0x42, 0x5A, 0x4B, 0x4B, 0x75, 0x68, 0x47, 0x78, 0x65,
     0x70, 0x6E, 0x64, 0x30, 0x00, 0x06, 0x00, 0x09, 0x51, 0x42, 0x7A, 0x50, 0x3A, 0x74, 0x6E, 0x57,
@@ -36,12 +28,17 @@ pub const DEFAULT_PACKET_TEMPLATE: &[u8] = &[
     0x2B, 0x1F, 0xB6, 0x35,
 ];
 
+/// Default `drover.ini` written when no config exists in the carrier folder,
+/// host folder, per-client temp backup or sibling client folders.
+/// Mirrors `dist/drover.ini`.
 pub const DEFAULT_INI_TEMPLATE: &str = "[drover]\n\
 ; Proxy server for Discord TCP traffic: http://host:port or socks5://host:port\n\
 ; Empty value = Direct mode (UDP voice trick only, no proxy)\n\
-proxy = http://127.0.0.1:1080\n\
+proxy =\n\
 ; Uncomment to enable drover-<pid>.log next to Discord.exe (truncated every launch):\n\
 ; logs = true\n\
+; If the proxy host cannot be resolved: block (default) or direct (fail-open):\n\
+; on_proxy_error = block\n\
 ; Optional voice tuning for future Discord versions (defaults shown):\n\
 ; voice_packet_len = 74\n\
 ; voice_prefix_delay_ms = 50\n\
@@ -68,6 +65,10 @@ pub struct DroverOptions {
     /// injection (Discord voice servers). Unset = 19250..=19600.
     pub voice_port_min: Option<u16>,
     pub voice_port_max: Option<u16>,
+    /// Policy when `proxy` is set but the proxy host cannot be resolved:
+    /// "block" (default) fails affected connections instead of leaking
+    /// traffic direct; the literal value "direct" keeps fail-open.
+    pub on_proxy_error: String,
 }
 
 impl DroverOptions {
@@ -91,6 +92,13 @@ impl DroverOptions {
             (DEFAULT_VOICE_PORT_MIN, DEFAULT_VOICE_PORT_MAX)
         }
     }
+
+    /// True when an unresolvable proxy must fail connections instead of
+    /// falling back to a direct connection (default, privacy-preserving).
+    /// Only the literal value "direct" opts into fail-open.
+    pub fn proxy_error_blocks(&self) -> bool {
+        !self.on_proxy_error.eq_ignore_ascii_case("direct")
+    }
 }
 
 pub const DEFAULT_VOICE_PACKET_LEN: usize = 74;
@@ -112,13 +120,25 @@ fn strip_inline_comment(value: &str) -> &str {
 }
 
 pub fn load_options(path: &Path) -> DroverOptions {
+    use std::io::Read as _;
+    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
     let mut result = DroverOptions::default();
     // Lossy decode: a stray non-UTF-8 byte (e.g. a CP1251 comment saved
     // by Russian Windows Notepad) must not discard the whole config.
     // A UTF-8 BOM is stripped so the [drover] header is recognised.
-    let Ok(bytes) = fs::read(path) else {
+    // Bounded read prevents an accidental huge file from exhausting memory.
+    let Ok(file) = fs::File::open(path) else {
         return result;
     };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_CONFIG_BYTES
+    {
+        return result;
+    }
     let decoded = String::from_utf8_lossy(&bytes);
     let text: &str = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
     let mut in_section = false;
@@ -181,6 +201,8 @@ pub fn load_options(path: &Path) -> DroverOptions {
                         result.voice_port_max = Some(n);
                     }
                 }
+            } else if key.eq_ignore_ascii_case("on_proxy_error") {
+                result.on_proxy_error = value.to_string();
             }
         }
     }
@@ -291,5 +313,19 @@ mod tests {
     fn missing_file_is_empty() {
         let opt = load_options(Path::new("Z:\\definitely\\missing\\drover.ini"));
         assert_eq!(opt.proxy, "");
+    }
+
+    #[test]
+    fn proxy_error_policy_defaults_to_block() {
+        let dir = std::env::temp_dir().join(format!("drover-test-pe-{}.ini", std::process::id()));
+        fs::write(&dir, "[drover]\nproxy = http://127.0.0.1:1080\n").unwrap();
+        assert!(load_options(&dir).proxy_error_blocks());
+        fs::write(&dir, "[drover]\non_proxy_error = direct\n").unwrap();
+        assert!(!load_options(&dir).proxy_error_blocks());
+        fs::write(&dir, "[drover]\non_proxy_error = DIRECT\n").unwrap();
+        assert!(!load_options(&dir).proxy_error_blocks());
+        fs::write(&dir, "[drover]\non_proxy_error = block\n").unwrap();
+        assert!(load_options(&dir).proxy_error_blocks());
+        let _ = fs::remove_file(dir);
     }
 }

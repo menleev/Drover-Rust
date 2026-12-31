@@ -55,9 +55,7 @@ fn gen_bridge_token() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     // Preferred: OS CSPRNG (token guards the loopback bridge against
     // other local users). Time+pid splitmix below is only a fallback.
-    // Resolved dynamically from the SYSTEM bcrypt.dll (absolute path):
-    // in the bcrypt-carrier process a direct import would bind to our
-    // own forwarder export and collide at link time.
+    // Resolved dynamically from the SYSTEM bcrypt.dll (absolute path).
     let mut random = [0u8; 32];
     static GEN_RANDOM_ADDR: OnceLock<usize> = OnceLock::new();
     let gen_random_addr = *GEN_RANDOM_ADDR.get_or_init(|| {
@@ -136,6 +134,7 @@ fn start_socks_bridge() {
             token,
             Some(bridge_logger),
             p.is_socks4,
+            p.is_socks4a,
         ) {
             Some(port) => {
                 if BRIDGE_PORT.set(port).is_err() {
@@ -143,8 +142,15 @@ fn start_socks_bridge() {
                 }
                 notify_bridge_waiters();
                 if logging_on() {
+                    let scheme = if p.is_socks4a {
+                        "socks4a"
+                    } else if p.is_socks4 {
+                        "socks4"
+                    } else {
+                        "socks5"
+                    };
                     log_line(&format!(
-                        "[bridge] listening 127.0.0.1:{port} token={}… -> socks5 {}:{}",
+                        "[bridge] listening 127.0.0.1:{port} token={}… -> {scheme} {}:{}",
                         &token[..8.min(token.len())],
                         p.host,
                         p.port
@@ -204,30 +210,264 @@ where
 /// compile-time templates are the only source.
 fn ensure_config_files_next_to_exe() {
     let Some(dir) = EXE_DIR.get() else { return };
-    // Only Discord's own processes get config files dropped next to
-    // their exe. A carrier loaded into some other host process (test
-    // hosts, tools) must not litter that folder with drover.ini.
+    // Only main Discord client executables recreate missing config files
+    // next to themselves; injected helper/updater processes must not
+    // litter their host folder.
     let is_discord_host = EXE_PATH
         .get()
         .and_then(|p| p.file_name())
-        .map(|n| {
-            let base = n.to_string_lossy().to_lowercase();
-            base.contains("discord") || base == "updater_bootstrap.exe"
-        })
+        .map(|n| folders::is_discord_executable(&n.to_string_lossy()))
         .unwrap_or(false);
     if !is_discord_host {
         return;
     }
     let ini = dir.join(OPTIONS_FILENAME);
-    if !ini.is_file() {
-        if std::fs::write(&ini, drover_core::config::DEFAULT_INI_TEMPLATE).is_ok() && logging_on() {
-            log_line("[init] drover.ini recreated from default template");
-        }
+    if !ini.is_file()
+        && write_bytes_if_missing(&ini, drover_core::config::DEFAULT_INI_TEMPLATE.as_bytes())
+        && logging_on()
+    {
+        log_line("[init] drover.ini recreated from default template");
     }
     let packet = dir.join(PACKET_FILENAME);
     if !packet.is_file() {
-        let _ = std::fs::write(&packet, drover_core::config::DEFAULT_PACKET_TEMPLATE);
+        let _ = write_bytes_if_missing(&packet, drover_core::config::DEFAULT_PACKET_TEMPLATE);
     }
+}
+
+// ---------------------------------------------------------------------------
+// MoveFileExW / ReplaceFileW hooks: the Squirrel updater renames new
+// version folders into place. When our carrier is loaded in the updater
+// process (injected via CreateProcessW), these hooks plant our carrier
+// + config into the fresh app-* / phoenix-* folder so it starts
+// protected on the very first launch.
+// ---------------------------------------------------------------------------
+
+fn is_client_update_trigger(path: &Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    folders::is_discord_executable(name)
+        || name.eq_ignore_ascii_case("discord_media.exe")
+        || name.eq_ignore_ascii_case("discord-packaging.json")
+}
+
+unsafe extern "system" fn my_move_file_ex_w(
+    lp_existing: *const u16,
+    lp_new: *const u16,
+    flags: u32,
+) -> i32 {
+    let Some(real): Option<MoveFileExFn> = trampoline(&REAL_MOVE_FILE_EX_W) else {
+        return 0;
+    };
+    let rc = real(lp_existing, lp_new, flags);
+    if rc != 0 && !lp_new.is_null() {
+        let saved_err = unsafe { w::GetLastError() };
+        let new_path = w::wide_from_ptr(lp_new);
+        let p = Path::new(&new_path);
+        // Folder rename (`...\app-<ver>` / `...\phoenix-<ver>`) or a file
+        // moved inside a version folder.
+        let client_dir = if p.is_dir() {
+            p
+        } else {
+            match p.parent() {
+                Some(parent) => parent,
+                None => {
+                    unsafe { w::SetLastError(saved_err) };
+                    return rc;
+                }
+            }
+        };
+        if folders::is_client_host_dir(client_dir) && is_client_update_trigger(p) {
+            plant_into_client_siblings_of(client_dir);
+        }
+        unsafe { w::SetLastError(saved_err) };
+    }
+    rc
+}
+
+unsafe extern "system" fn my_replace_file_w(
+    lp_existing: *const u16,
+    lp_replacement: *const u16,
+    lp_backup: *const u16,
+    flags: u32,
+    reserved1: *mut c_void,
+    reserved2: *mut c_void,
+) -> i32 {
+    let Some(real): Option<ReplaceFileFn> = trampoline(&REAL_REPLACE_FILE_W) else {
+        return 0;
+    };
+    let rc = real(lp_existing, lp_replacement, lp_backup, flags, reserved1, reserved2);
+    if rc != 0 && !lp_existing.is_null() {
+        let saved_err = unsafe { w::GetLastError() };
+        let existing_path = w::wide_from_ptr(lp_existing);
+        let p = Path::new(&existing_path);
+        // The replaced file lives in the target version folder; the
+        // replacement source may be a temp file elsewhere.
+        let client_dir = if p.is_dir() {
+            p
+        } else {
+            match p.parent() {
+                Some(parent) => parent,
+                None => {
+                    unsafe { w::SetLastError(saved_err) };
+                    return rc;
+                }
+            }
+        };
+        if folders::is_client_host_dir(client_dir) && is_client_update_trigger(p) {
+            plant_into_client_siblings_of(client_dir);
+        }
+        unsafe { w::SetLastError(saved_err) };
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// WinHTTP / IE proxy config hooks (parity with hdrover's "fix updater
+// proxy handling"): processes that query system proxy configuration get
+// the configured proxy without touching the real registry or system
+// settings. Only active when `proxy` is specified.
+// ---------------------------------------------------------------------------
+
+fn proxy_host_port(p: &ProxyValue) -> String {
+    if p.host_is_ipv6 {
+        format!("[{}]:{}", p.host, p.port)
+    } else {
+        format!("{}:{}", p.host, p.port)
+    }
+}
+
+unsafe extern "system" fn my_winhttp_get_ie_proxy_config(
+    config: *mut WinHttpCurrentUserIeProxyConfig,
+) -> i32 {
+    let p = proxy();
+    if p.specified && !IS_PHOENIX_EXE.get().copied().unwrap_or(false) && !config.is_null() {
+        let server = proxy_host_port(p);
+        let wide = w::wide_z(&server);
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        let ptr = unsafe { w::GlobalAlloc(w::GMEM_FIXED, bytes) } as *mut u16;
+        if ptr.is_null() {
+            unsafe { w::SetLastError(8) }; // ERROR_NOT_ENOUGH_MEMORY
+            return 0;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            *config = WinHttpCurrentUserIeProxyConfig {
+                f_auto_detect: 0,
+                lpsz_auto_config_url: std::ptr::null_mut(),
+                lpsz_proxy: ptr,
+                lpsz_proxy_bypass: std::ptr::null_mut(),
+            };
+        }
+        return 1;
+    }
+    let Some(real): Option<WinHttpGetIEProxyConfigFn> = trampoline(&REAL_WINHTTP_IE_PROXY) else {
+        return 0;
+    };
+    real(config)
+}
+
+fn registry_key_path(key: *mut c_void) -> String {
+    let mut buf = [0u8; 2048];
+    let mut len: u32 = 0;
+    let status = unsafe {
+        w::NtQueryKey(
+            key,
+            3, // KeyNameInformation
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut len,
+        )
+    };
+    if status != 0 || len < 4 {
+        return String::new();
+    }
+    let name_bytes = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let end = (4usize.saturating_add(name_bytes))
+        .min(len as usize)
+        .min(buf.len());
+    let units: Vec<u16> = buf[4..end]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn is_internet_settings_key(key: *mut c_void) -> bool {
+    let path = registry_key_path(key);
+    let lower = path
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    lower.ends_with("\\software\\microsoft\\windows\\currentversion\\internet settings")
+}
+
+unsafe fn fill_fake_proxy_value(
+    value_name: &str,
+    value_type: *mut u32,
+    data: *mut u8,
+    data_len: *mut u32,
+) -> i32 {
+    if !data.is_null() && data_len.is_null() {
+        return w::ERROR_INVALID_PARAMETER;
+    }
+    let p = proxy();
+    let lower = value_name.to_ascii_lowercase();
+    let (ty, bytes): (u32, Vec<u8>) = if lower == "proxyenable" {
+        (4, 1u32.to_le_bytes().to_vec()) // REG_DWORD
+    } else if lower == "proxyoverride" {
+        (1, 0u16.to_le_bytes().to_vec()) // REG_SZ empty
+    } else {
+        let server = proxy_host_port(p);
+        let wide = w::wide_z(&server);
+        let mut bytes = Vec::with_capacity(wide.len() * 2);
+        for u in wide {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        (1, bytes)
+    };
+    if !value_type.is_null() {
+        *value_type = ty;
+    }
+    if !data_len.is_null() {
+        let required = bytes.len() as u32;
+        let too_small = !data.is_null() && *data_len < required;
+        *data_len = required;
+        if too_small {
+            return w::ERROR_MORE_DATA;
+        }
+        if !data.is_null() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn my_reg_query_value_ex_w(
+    key: *mut c_void,
+    value_name: *const u16,
+    reserved: *mut u32,
+    value_type: *mut u32,
+    data: *mut u8,
+    data_len: *mut u32,
+) -> i32 {
+    let p = proxy();
+    if p.specified && !IS_PHOENIX_EXE.get().copied().unwrap_or(false) && !value_name.is_null() {
+        let name = w::wide_from_ptr(value_name);
+        if (name.eq_ignore_ascii_case("ProxyEnable")
+            || name.eq_ignore_ascii_case("ProxyServer")
+            || name.eq_ignore_ascii_case("ProxyOverride"))
+            && is_internet_settings_key(key)
+        {
+            return unsafe { fill_fake_proxy_value(&name, value_type, data, data_len) };
+        }
+    }
+    let Some(real): Option<RegQueryValueExWFn> = trampoline(&REAL_REG_QUERY_VALUE_EX_W) else {
+        return 5; // ERROR_ACCESS_DENIED
+    };
+    real(key, value_name, reserved, value_type, data, data_len)
 }
 
 /// Called once from DllMain (DLL_PROCESS_ATTACH). Never fails the host
@@ -268,21 +508,44 @@ pub fn install() {
     let exe_dir = exe_path
         .as_ref()
         .and_then(|p| p.parent().map(Path::to_path_buf));
+    if let Some(cp) = own_carrier_path() {
+        if let Some(cd) = cp.parent() {
+            let _ = CARRIER_DIR.set(cd.to_path_buf());
+        }
+        let _ = CARRIER_PATH.set(cp);
+    }
+    let host_name = exe_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    if !is_supported_host(&host_name) {
+        // Some unrelated application loaded the carrier; stay inert.
+        return;
+    }
+    let is_phoenix = exe_dir
+        .as_ref()
+        .map(|d| folders::is_phoenix_dir(d))
+        .unwrap_or(false);
+    let _ = IS_PHOENIX_EXE.set(is_phoenix);
     if let Some(p) = exe_path {
-        let is_phoenix = p.to_string_lossy().to_lowercase().contains("\\phoenix-");
-        let _ = IS_PHOENIX_EXE.set(is_phoenix);
         let _ = EXE_PATH.set(p);
     }
     if let Some(d) = exe_dir {
         let _ = EXE_DIR.set(d);
     }
-    ensure_config_files_next_to_exe();
-
-    // Config (parity: drover.ini next to the executable).
-    let options = EXE_DIR
-        .get()
-        .map(|d| drover_core::config::load_options(&d.join(OPTIONS_FILENAME)))
-        .unwrap_or_default();
+    // Config: current family's host/carrier folder, its temp backup, then
+    // same-family sibling version folders.
+    let options = match resolve_config_file(OPTIONS_FILENAME) {
+        Some(p) => drover_core::config::load_options(&p),
+        None => {
+            ensure_config_files_next_to_exe();
+            resolve_config_file(OPTIONS_FILENAME)
+                .map(|p| drover_core::config::load_options(&p))
+                .unwrap_or_default()
+        }
+    };
     let parsed = ProxyValue::parse(&options.proxy);
     let _ = PROXY.set(parsed.clone());
     let _ = OPTIONS.set(options.clone());
@@ -312,9 +575,24 @@ pub fn install() {
         }
     }
 
-    // Hook targets.
-    let kernel32 = w::load_library("kernel32.dll");
-    let ws2 = w::load_library("WS2_32.dll");
+    // Hook targets (resolved from System32 by absolute path to avoid app-dir
+    // DLL hijacking; prefer GetModuleHandleW for already-loaded modules).
+    let kernel32 = {
+        let h = unsafe { w::GetModuleHandleW(w::wide_z("kernel32.dll").as_ptr()) };
+        if h.is_null() {
+            w::load_system_dll("kernel32.dll")
+        } else {
+            h
+        }
+    };
+    let ws2 = {
+        let h = unsafe { w::GetModuleHandleW(w::wide_z("WS2_32.dll").as_ptr()) };
+        if h.is_null() {
+            w::load_system_dll("WS2_32.dll")
+        } else {
+            h
+        }
+    };
 
     let status = unsafe { MH_Initialize() };
     log_line(&format!("[init] MH_Initialize status={status}"));
@@ -445,14 +723,61 @@ pub fn install() {
         "sendto"
     );
 
-    // Direct (unhooked) sendto for the UDP prefix injection.
-    let sendto_addr = w::proc_address(ws2, "sendto");
-    REAL_SENDTO.store(sendto_addr as usize, Ordering::Relaxed);
+    // File-system hooks: catch Squirrel moving new version folders into place.
+    hook!(
+        kernel32,
+        "MoveFileExW",
+        my_move_file_ex_w as MoveFileExFn,
+        &REAL_MOVE_FILE_EX_W,
+        "MoveFileExW"
+    );
+    hook!(
+        kernel32,
+        "ReplaceFileW",
+        my_replace_file_w as ReplaceFileFn,
+        &REAL_REPLACE_FILE_W,
+        "ReplaceFileW"
+    );
+
+    // Proxy config APIs used by updaters/native clients instead of env vars.
+    // Inside DllMain only hook modules already loaded in memory; if winhttp
+    // or advapi32 is not loaded yet, defer loading + hooking to the background
+    // maintenance thread so we do not call LoadLibraryW on non-KnownDLLs
+    // under the loader lock.
+    let mut defer_winhttp = false;
+    let mut defer_advapi = false;
+    if parsed.specified {
+        let winhttp = unsafe { w::GetModuleHandleW(w::wide_z("winhttp.dll").as_ptr()) };
+        if !winhttp.is_null() {
+            hook!(
+                winhttp,
+                "WinHttpGetIEProxyConfigForCurrentUser",
+                my_winhttp_get_ie_proxy_config as WinHttpGetIEProxyConfigFn,
+                &REAL_WINHTTP_IE_PROXY,
+                "WinHttpGetIEProxyConfigForCurrentUser"
+            );
+        } else {
+            defer_winhttp = true;
+        }
+        let advapi = unsafe { w::GetModuleHandleW(w::wide_z("advapi32.dll").as_ptr()) };
+        if !advapi.is_null() {
+            hook!(
+                advapi,
+                "RegQueryValueExW",
+                my_reg_query_value_ex_w as RegQueryValueExWFn,
+                &REAL_REG_QUERY_VALUE_EX_W,
+                "RegQueryValueExW"
+            );
+        } else {
+            defer_advapi = true;
+        }
+    }
 
     build_command_line_cache();
 
-    // Single transaction (one thread-freeze for all hooks — the fast
-    // path); on failure, roll back everything we created.
+    // Single transaction (one thread-freeze for all core hooks — runs
+    // synchronously before DllMain returns so GetCommandLineW/Winsock calls
+    // at process startup cannot race unhooked). On failure, roll back.
     let status = unsafe { MH_EnableHook(std::ptr::null_mut()) };
     if status != MH_OK {
         for target in &hook_targets {
@@ -471,6 +796,54 @@ pub fn install() {
     log_line(&format!(
         "[init] hooks created={enabled} enable status={status}"
     ));
+
+    // Off-loader-lock maintenance: backup directory scans/copies, stale log
+    // cleanup, and loading/hooking optional system DLLs not yet mapped (only
+    // in main client/updater processes — never force-load winhttp into
+    // Chromium renderer/utility sandboxes).
+    let manage_backups = should_manage_backups(&host_name);
+    let late_winhttp = defer_winhttp && manage_backups;
+    let late_advapi = defer_advapi && manage_backups;
+    if manage_backups || STALE_LOG_CLEANUP_TARGET.get().is_some() || late_winhttp || late_advapi {
+        let _ = std::thread::Builder::new()
+            .name("drover-post-init".into())
+            .spawn(move || {
+                let _ = std::panic::catch_unwind(|| {
+                    if let Some((dir, own_name)) = STALE_LOG_CLEANUP_TARGET.get() {
+                        cleanup_stale_logs(dir, own_name);
+                    }
+                    if manage_backups {
+                        seed_client_backups();
+                        save_client_backup();
+                    }
+                    if late_winhttp {
+                        let winhttp = w::load_system_dll("winhttp.dll");
+                        let target =
+                            w::proc_address(winhttp, "WinHttpGetIEProxyConfigForCurrentUser");
+                        if create_hook(
+                            target,
+                            my_winhttp_get_ie_proxy_config as WinHttpGetIEProxyConfigFn,
+                            &REAL_WINHTTP_IE_PROXY,
+                            "WinHttpGetIEProxyConfigForCurrentUser(late)",
+                        ) {
+                            unsafe { MH_EnableHook(target) };
+                        }
+                    }
+                    if late_advapi {
+                        let advapi = w::load_system_dll("advapi32.dll");
+                        let target = w::proc_address(advapi, "RegQueryValueExW");
+                        if create_hook(
+                            target,
+                            my_reg_query_value_ex_w as RegQueryValueExWFn,
+                            &REAL_REG_QUERY_VALUE_EX_W,
+                            "RegQueryValueExW(late)",
+                        ) {
+                            unsafe { MH_EnableHook(target) };
+                        }
+                    }
+                });
+            });
+    }
     // The SOCKS bridge starts lazily on the first env query (see
     // my_get_environment_variable_w) — processes that never read the
     // proxy env pay no bind/thread cost at startup.
@@ -497,19 +870,48 @@ fn build_command_line_cache() {
     // --proxy-server there is pointless and risks unknown-arg handling
     // differences. Its traffic is covered by socket-level tunnels
     // (the env hook deliberately abstains for Phoenix).
-    let exe_is_phoenix = EXE_PATH
+    let exe_is_phoenix = EXE_DIR
         .get()
-        .map(|p| {
-            let s = p.to_string_lossy().to_lowercase();
-            s.contains("\\phoenix-")
-        })
+        .map(|d| folders::is_phoenix_dir(d))
         .unwrap_or(false);
-    if p.specified && exe_is_discord && !exe_is_phoenix && !cmdline.contains("--proxy-server") {
-        cmdline.push_str(&format!(" --proxy-server={}", p.format_chrome_proxy()));
+    // Only Electron app-* folders take Chromium switches (parity with
+    // hdrover's IsAppHostDir guard); root launcher gets nothing.
+    let exe_is_app_host = EXE_DIR
+        .get()
+        .map(|d| folders::is_electron_dir(d))
+        .unwrap_or(false);
+    if p.specified
+        && exe_is_discord
+        && exe_is_app_host
+        && !exe_is_phoenix
+        && !cmdline.contains("--proxy-server")
+    {
+        let flag = format!("--proxy-server={}", p.format_chrome_proxy());
+        insert_before_double_dash(&mut cmdline, &flag);
     }
     let _ = CMDLINE_CACHE.set(w::wide_z(&cmdline));
     log_line(&format!(
         "[init] command line cache built (proxy flag appended={})",
         cmdline.contains("--proxy-server")
     ));
+}
+
+/// Insert a Chromium switch before the first unquoted ` -- ` separator
+/// (Chromium ignores switches after `--` for rest arguments); append when
+/// there is no separator. Parity with hdrover BuildCommandLineCache.
+fn insert_before_double_dash(cmdline: &mut String, flag: &str) {
+    let mut search_from = 0usize;
+    while let Some(rel) = cmdline[search_from..].find(" -- ") {
+        let idx = search_from + rel;
+        let quotes = cmdline[..idx].bytes().filter(|&b| b == b'"').count();
+        if quotes % 2 == 0 {
+            cmdline.insert_str(idx, &format!(" {flag}"));
+            return;
+        }
+        search_from = idx + 4;
+    }
+    if !cmdline.is_empty() {
+        cmdline.push(' ');
+    }
+    cmdline.push_str(flag);
 }

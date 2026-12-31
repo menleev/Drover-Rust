@@ -44,7 +44,12 @@ unsafe extern "system" fn my_get_environment_variable_w(
                         "http://{BRIDGE_USER}:{}@127.0.0.1:{port}",
                         BRIDGE_TOKEN.get().map(|s| s.as_str()).unwrap_or("")
                     ),
-                    None => p.format_http_env(),
+                    None => {
+                        if logging_on() {
+                            log_line("[bridge] unavailable; falling back to raw proxy env URL");
+                        }
+                        p.format_http_env()
+                    }
                 }
             } else {
                 p.format_http_env()

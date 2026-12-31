@@ -9,42 +9,97 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.97.1"
           targets: x86_64-pc-windows-msvc
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Format check
         run: cargo fmt --all --check
 
-      - name: Test core
-        run: cargo test -p drover-core
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -A clippy::not_unsafe_ptr_arg_deref
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
 
       - name: Build DLL (version.dll)
-        run: cargo build --release -p drover-dll
+        run: cargo build --release --locked -p drover-dll
 
       - name: Build Phoenix carrier (CoreMessaging.dll)
-        run: cargo build --release -p drover-coremsg
+        run: cargo build --release --locked -p drover-coremsg
 
-      - name: Verify carrier DLLs exist
+      - name: Verify release binaries and exports
         shell: pwsh
         run: |
-          foreach ($dll in @('target/release/version.dll', 'target/release/CoreMessaging.dll')) {
-            if (!(Test-Path $dll)) { throw "missing $dll" }
-            Write-Host "$dll OK, $((Get-Item $dll).Length) bytes"
+          foreach ($bin in @('target/release/version.dll', 'target/release/CoreMessaging.dll')) {
+            if (!(Test-Path $bin)) { throw "missing $bin" }
+            Write-Host "$bin OK, $((Get-Item $bin).Length) bytes"
           }
+          $dumpbin = Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          function Get-Exports([string]$dll) {
+            & $dumpbin /nologo /exports $dll | ForEach-Object {
+              if ($_ -match '^\s+\d+\s+[0-9A-Fa-f]+\s+(?:[0-9A-Fa-f]+\s+)?([A-Za-z_][A-Za-z0-9_]*)\b') { $Matches[1] }
+            }
+          }
+          $verOurs = @(Get-Exports 'target/release/version.dll' | Sort-Object)
+          $verSys = @(Get-Exports "$env:SystemRoot\System32\version.dll" | Sort-Object)
+          if ($verOurs.Count -ne 17 -or (Compare-Object $verSys $verOurs)) {
+            throw 'version.dll export mismatch vs System32'
+          }
+          $cmOurs = @(Get-Exports 'target/release/CoreMessaging.dll')
+          $cmSnap = @(Get-Content 'crates/drover-coremsg/coremsg-exports.txt' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+          $missing = @($cmSnap | Where-Object { $cmOurs -notcontains $_ })
+          if ($missing.Count -gt 0) { throw "CoreMessaging.dll missing exports: $($missing -join ', ')" }
+          if ($cmOurs -contains 'DllMain') { throw 'CoreMessaging.dll should not export DllMain' }
+          Write-Host 'Export checks OK'
 
       - name: Stage release files
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force staging | Out-Null
-          Copy-Item target/release/version.dll staging/
-          Copy-Item target/release/CoreMessaging.dll staging/
-          Copy-Item dist/drover.ini staging/
-          Copy-Item dist/drover-packet.bin staging/
+          New-Item -ItemType Directory -Force staging/stable, staging/phoenix, staging/full/1-Discord-Stable, staging/full/2-Discord-Phoenix | Out-Null
+
+          $stableReadme = @"
+          1. Закрой Discord.
+          2. Скопируй version.dll, drover.ini и drover-packet.bin в:
+             %LOCALAPPDATA%\Discord\app-<версия>\  (где лежит Discord.exe)
+          3. В drover.ini впиши свой прокси: proxy = socks5://127.0.0.1:2080
+          4. Запусти Discord.
+
+          EN: Close Discord, copy all 3 files to %LOCALAPPDATA%\Discord\app-<version>\, set proxy in drover.ini, launch Discord.
+          "@
+          $stableReadme | Set-Content -Path staging/stable/README.txt -Encoding UTF8
+          Copy-Item target/release/version.dll, dist/drover.ini, dist/drover-packet.bin staging/stable/
+          Copy-Item staging/stable/* staging/full/1-Discord-Stable/
+
+          $phoenixReadme = @"
+          1. Закрой Discord Phoenix.
+          2. Скопируй CoreMessaging.dll, drover.ini и drover-packet.bin в:
+             %LOCALAPPDATA%\Discord\phoenix-<версия>\  (где лежит Discord.exe)
+          3. В drover.ini впиши свой прокси: proxy = socks5://127.0.0.1:2080
+          4. Запусти Discord.exe.
+
+          EN: Close Phoenix, copy all 3 files to %LOCALAPPDATA%\Discord\phoenix-<version>\, set proxy in drover.ini, launch Discord.exe.
+          "@
+          $phoenixReadme | Set-Content -Path staging/phoenix/README.txt -Encoding UTF8
+          Copy-Item target/release/CoreMessaging.dll, dist/drover.ini, dist/drover-packet.bin staging/phoenix/
+          Copy-Item staging/phoenix/* staging/full/2-Discord-Phoenix/
+
+          $fullReadme = @"
+          1-Discord-Stable\   -> скопируй файлы в %LOCALAPPDATA%\Discord\app-<версия>\
+          2-Discord-Phoenix\  -> скопируй файлы в %LOCALAPPDATA%\Discord\phoenix-<версия>\
+
+          В обеих папках открой drover.ini и укажи свой прокси в строке proxy =
+          "@
+          $fullReadme | Set-Content -Path staging/full/README.txt -Encoding UTF8
 
       - uses: actions/upload-artifact@v4
         with:
@@ -63,17 +118,28 @@ jobs:
           name: drover-dist
           path: staging
 
-      - name: Pack release archive
+      - name: Pack release archives
         shell: pwsh
         run: |
-          Compress-Archive -Path staging/version.dll, staging/CoreMessaging.dll, staging/drover.ini, staging/drover-packet.bin -DestinationPath "drover-${{ github.ref_name }}.zip"
+          New-Item -ItemType Directory -Force release | Out-Null
+          $tag = "${{ github.ref_name }}"
+          Compress-Archive -Path staging/stable/* -DestinationPath "release/drover-discord-stable-$tag.zip"
+          Compress-Archive -Path staging/phoenix/* -DestinationPath "release/drover-discord-phoenix-$tag.zip"
+          Compress-Archive -Path staging/full/* -DestinationPath "release/drover-$tag.zip"
+          $sums = Get-ChildItem release -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          }
+          $sums | Set-Content -Path release/SHA256SUMS.txt -Encoding ASCII
 
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            - **Обычный Discord (Stable):** `drover-discord-stable-${{ github.ref_name }}.zip` → распакуй в `%LOCALAPPDATA%\Discord\app-<версия>\`, впиши прокси в `drover.ini`.
+            - **Discord Phoenix:** `drover-discord-phoenix-${{ github.ref_name }}.zip` → распакуй в `%LOCALAPPDATA%\Discord\phoenix-<версия>\`, впиши прокси в `drover.ini`.
+            - **Обе версии в одном архиве:** `drover-${{ github.ref_name }}.zip` (папки `1-Discord-Stable` и `2-Discord-Phoenix`).
           files: |
-            staging/version.dll
-            staging/CoreMessaging.dll
-            staging/drover.ini
-            staging/drover-packet.bin
-            drover-${{ github.ref_name }}.zip
+            release/drover-discord-stable-${{ github.ref_name }}.zip
+            release/drover-discord-phoenix-${{ github.ref_name }}.zip
+            release/drover-${{ github.ref_name }}.zip
+            release/SHA256SUMS.txt

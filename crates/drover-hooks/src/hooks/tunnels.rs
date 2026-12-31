@@ -23,13 +23,37 @@
 // appeared to work when those endpoints were reachable directly.
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
-static PROXY_SOCKADDR: OnceLock<Vec<u8>> = OnceLock::new();
+/// Proxy address per socket family. A destination socket can only connect
+/// to an address of its own family, so IPv4 and IPv6 images are kept and
+/// picked by the pending destination family.
+static PROXY_SOCKADDR_V4: OnceLock<Vec<u8>> = OnceLock::new();
+static PROXY_SOCKADDR_V6: OnceLock<Vec<u8>> = OnceLock::new();
 
 /// Textual IPs the proxy host resolved to — used to recognise
 /// "connection to the proxy itself" when the proxy was configured
 /// by hostname (destinations arrive as resolved IPs, not names).
 static PROXY_IPS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// One-shot log for "the proxy has no address of this socket family".
+static FAMILY_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Three-way classification of a connect destination.
+enum DestClass {
+    /// Not the proxy and not loopback: rewrite to the proxy address.
+    Redirect,
+    /// Leave the destination alone (loopback, or no proxy configured).
+    Direct,
+    /// The destination is the configured proxy itself: leave it alone and
+    /// remember that this socket may carry Proxy-Authorization.
+    ProxyItself,
+}
+
+/// Result of `redirect_decision` for a connect-like call.
+enum Redirect {
+    Tunnel(PendingTunnel),
+    Direct,
+    Block,
+}
 
 fn parse_sockaddr(ptr: *const u8, len: i32) -> Option<(String, u16, u8)> {
     if ptr.is_null() || len < 2 {
@@ -55,32 +79,107 @@ fn parse_sockaddr(ptr: *const u8, len: i32) -> Option<(String, u16, u8)> {
     }
 }
 
-fn should_redirect_dest(ip: &str, port: u16) -> bool {
-    let p = proxy();
-    if !p.specified {
-        return false;
+fn normalize_ip_str(ip: &str) -> String {
+    if let Ok(parsed) = ip.parse::<std::net::IpAddr>() {
+        if let std::net::IpAddr::V6(v6) = parsed {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+        }
+        return parsed.to_string();
     }
-    if ip == "127.0.0.1" || ip == "::1" || ip == "0.0.0.0" || ip.starts_with("127.") {
-        return false;
-    }
-    if port == p.port
-        && (ip == p.host
-            || PROXY_IPS
-                .get()
-                .map(|v| v.iter().any(|x| x == ip))
-                .unwrap_or(false))
-    {
-        return false;
-    }
-    true
+    ip.to_string()
 }
 
-/// Resolve the proxy host to a connectable sockaddr (first result) and
-/// remember all resolved IPs. Called lazily from redirect_decision
-/// (application thread), not from DllMain: DNS under the loader lock
+fn classify_dest_with(ip: &str, port: u16, p: &ProxyValue, proxy_ips: &[String]) -> DestClass {
+    if !p.specified {
+        return DestClass::Direct;
+    }
+    let norm = normalize_ip_str(ip);
+    let proxy_host_norm = normalize_ip_str(&p.host);
+    // Check the proxy match BEFORE the loopback check: a local proxy
+    // (http://127.0.0.1:1080) is the common case and must still be
+    // flagged as ProxyItself so auth proxies work.
+    if port == p.port && (norm == proxy_host_norm || proxy_ips.iter().any(|x| x == &norm)) {
+        return DestClass::ProxyItself;
+    }
+    if norm == "127.0.0.1"
+        || norm == "::1"
+        || norm == "0.0.0.0"
+        || norm == "::"
+        || norm.starts_with("127.")
+    {
+        return DestClass::Direct;
+    }
+    DestClass::Redirect
+}
+
+fn classify_dest(ip: &str, port: u16) -> DestClass {
+    let empty: &[String] = &[];
+    let ips = PROXY_IPS.get().map(Vec::as_slice).unwrap_or(empty);
+    classify_dest_with(ip, port, proxy(), ips)
+}
+
+/// Build one byte image of sockaddr_in / sockaddr_in6 for the proxy.
+fn make_sockaddr(family: u16, port: u16, octets: &[u8]) -> Vec<u8> {
+    let mut v = if family == w::AF_INET {
+        vec![0u8; 16]
+    } else {
+        vec![0u8; 28]
+    };
+    v[0..2].copy_from_slice(&family.to_le_bytes());
+    v[2..4].copy_from_slice(&port.to_be_bytes());
+    if family == w::AF_INET {
+        v[4..8].copy_from_slice(&octets[..4]);
+    } else {
+        v[8..24].copy_from_slice(&octets[..16]);
+    }
+    v
+}
+
+fn store_proxy_addr(is_v4: bool, port: u16, octets: &[u8]) {
+    let family = if is_v4 { w::AF_INET } else { w::AF_INET6 };
+    let slot = if is_v4 {
+        &PROXY_SOCKADDR_V4
+    } else {
+        &PROXY_SOCKADDR_V6
+    };
+    if slot.get().is_none() {
+        let _ = slot.set(make_sockaddr(family, port, octets));
+    }
+}
+
+fn proxy_addr_ready() -> bool {
+    PROXY_SOCKADDR_V4.get().is_some() || PROXY_SOCKADDR_V6.get().is_some()
+}
+
+/// Sockaddr image for a socket of `family` (AF_INET/AF_INET6). Falls back to
+/// the other family when the proxy has no address of the socket's family;
+/// such a connect fails, but the fallback is logged instead of silently
+/// leaking the connection.
+fn proxy_addr_for(family: u8) -> Option<&'static [u8]> {
+    let v4 = PROXY_SOCKADDR_V4.get().map(|v| v.as_slice());
+    let v6 = PROXY_SOCKADDR_V6.get().map(|v| v.as_slice());
+    let want_v4 = family as u16 == w::AF_INET;
+    let picked = if want_v4 { v4.or(v6) } else { v6.or(v4) };
+    if let Some(addr) = picked {
+        let native = (want_v4 && addr.len() == 16) || (!want_v4 && addr.len() == 28);
+        if !native && !FAMILY_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+            log_line(&format!(
+                "[tunnel] proxy has no {} address, using the other family",
+                if want_v4 { "IPv4" } else { "IPv6" }
+            ));
+        }
+    }
+    picked
+}
+
+/// Resolve the proxy host and remember every resolved IP (for the
+/// "destination is the proxy" check). Called lazily from redirect_decision
+/// on an application thread, not from DllMain: DNS under the loader lock
 /// can stall process startup for hostname proxies.
 fn build_proxy_sockaddr() {
-    if PROXY_SOCKADDR.get().is_some() {
+    if proxy_addr_ready() {
         return;
     }
     let p = proxy();
@@ -90,24 +189,11 @@ fn build_proxy_sockaddr() {
     // IP-literal fast path (the common local-proxy case): build the
     // sockaddr directly, no DNS machinery involved at all.
     if let Ok(ip) = p.host.parse::<std::net::IpAddr>() {
-        let bytes = match ip {
-            std::net::IpAddr::V4(v4) => {
-                let mut v = vec![0u8; 16];
-                v[0..2].copy_from_slice(&w::AF_INET.to_le_bytes());
-                v[2..4].copy_from_slice(&p.port.to_be_bytes());
-                v[4..8].copy_from_slice(&v4.octets());
-                v
-            }
-            std::net::IpAddr::V6(v6) => {
-                let mut v = vec![0u8; 28];
-                v[0..2].copy_from_slice(&w::AF_INET6.to_le_bytes());
-                v[2..4].copy_from_slice(&p.port.to_be_bytes());
-                v[8..24].copy_from_slice(&v6.octets());
-                v
-            }
-        };
-        let _ = PROXY_IPS.set(vec![ip.to_string()]);
-        let _ = PROXY_SOCKADDR.set(bytes);
+        match ip {
+            std::net::IpAddr::V4(v4) => store_proxy_addr(true, p.port, &v4.octets()),
+            std::net::IpAddr::V6(v6) => store_proxy_addr(false, p.port, &v6.octets()),
+        }
+        let _ = PROXY_IPS.set(vec![normalize_ip_str(&ip.to_string())]);
         if logging_on() {
             log_line("[init] proxy sockaddr resolved=true (ip-literal)");
         }
@@ -116,55 +202,83 @@ fn build_proxy_sockaddr() {
     use std::net::ToSocketAddrs;
     if let Ok(addrs) = (p.host.as_str(), p.port).to_socket_addrs() {
         let mut ips: Vec<String> = Vec::new();
-        let mut first_bytes: Option<Vec<u8>> = None;
         for addr in addrs {
-            let bytes = match addr {
+            match addr {
                 std::net::SocketAddr::V4(a) => {
-                    ips.push(a.ip().to_string());
-                    let mut v = vec![0u8; 16];
-                    v[0..2].copy_from_slice(&w::AF_INET.to_le_bytes());
-                    v[2..4].copy_from_slice(&a.port().to_be_bytes());
-                    v[4..8].copy_from_slice(&a.ip().octets());
-                    v
+                    ips.push(normalize_ip_str(&a.ip().to_string()));
+                    store_proxy_addr(true, a.port(), &a.ip().octets());
                 }
                 std::net::SocketAddr::V6(a) => {
-                    ips.push(a.ip().to_string());
-                    let mut v = vec![0u8; 28];
-                    v[0..2].copy_from_slice(&w::AF_INET6.to_le_bytes());
-                    v[2..4].copy_from_slice(&a.port().to_be_bytes());
-                    v[8..24].copy_from_slice(&a.ip().octets());
-                    v
+                    ips.push(normalize_ip_str(&a.ip().to_string()));
+                    store_proxy_addr(false, a.port(), &a.ip().octets());
                 }
-            };
-            if first_bytes.is_none() {
-                first_bytes = Some(bytes);
             }
         }
-        if let Some(bytes) = first_bytes {
+        if !ips.is_empty() {
             let _ = PROXY_IPS.set(ips);
-            let _ = PROXY_SOCKADDR.set(bytes);
             if logging_on() {
-                log_line("[init] proxy sockaddr resolved=true");
+                log_line(&format!(
+                    "[init] proxy sockaddr resolved=true v4={} v6={}",
+                    PROXY_SOCKADDR_V4.get().is_some(),
+                    PROXY_SOCKADDR_V6.get().is_some()
+                ));
             }
         }
     }
 }
 
-fn redirect_decision(sock: usize, name: *const u8, name_len: i32) -> Option<PendingTunnel> {
-    let (ip, port, family) = parse_sockaddr(name, name_len)?;
+fn note_proxy_unresolved() {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let policy = if options().proxy_error_blocks() {
+        "BLOCKED"
+    } else {
+        "DIRECT"
+    };
+    let p = proxy();
+    log_line(&format!(
+        "[proxy] cannot resolve {}:{} - traffic is {policy} (on_proxy_error)",
+        p.host, p.port
+    ));
+}
+
+fn redirect_decision(sock: usize, name: *const u8, name_len: i32) -> Redirect {
+    let Some((ip, port, family)) = parse_sockaddr(name, name_len) else {
+        return Redirect::Direct;
+    };
     // Resolve BEFORE the self-destination check: for hostname proxies
     // the destination arrives as the resolved IP, and PROXY_IPS must
     // already be populated to recognise "already the proxy".
-    if PROXY_SOCKADDR.get().is_none() {
+    if !proxy_addr_ready() {
         build_proxy_sockaddr();
     }
-    if !should_redirect_dest(&ip, port) || !socket_is_tcp(sock) {
-        return None;
+    match classify_dest(&ip, port) {
+        DestClass::ProxyItself => {
+            // Not redirected: this socket talks to the proxy itself, so its
+            // first send may carry Proxy-Authorization (and only this one).
+            set_socket_to_proxy(sock, true);
+            return Redirect::Direct;
+        }
+        DestClass::Direct => {
+            set_socket_to_proxy(sock, false);
+            return Redirect::Direct;
+        }
+        DestClass::Redirect => set_socket_to_proxy(sock, false),
     }
-    if PROXY_SOCKADDR.get().is_none() {
-        return None;
+    if !socket_is_tcp(sock) {
+        return Redirect::Direct;
     }
-    Some(PendingTunnel {
+    if proxy_addr_for(family).is_none() {
+        note_proxy_unresolved();
+        return if options().proxy_error_blocks() {
+            Redirect::Block
+        } else {
+            Redirect::Direct
+        };
+    }
+    Redirect::Tunnel(PendingTunnel {
         ip,
         family,
         port,
@@ -225,10 +339,15 @@ fn read_http_head_ok(sock: usize) -> bool {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(HANDSHAKE_TIMEOUT_SEC as u64);
     loop {
-        if acc.len() > MAX_HTTP_HEAD_BYTES || std::time::Instant::now() > deadline {
+        let now = std::time::Instant::now();
+        if acc.len() > MAX_HTTP_HEAD_BYTES || now >= deadline {
             return false;
         }
-        if !w::socket_readable(sock, HANDSHAKE_TIMEOUT_SEC) {
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, u32::MAX as u128) as u32;
+        if !w::socket_readable_ms(sock, rem_ms) {
             return false;
         }
         let n = unsafe { real(sock, byte.as_mut_ptr(), 1, 0) };
@@ -261,7 +380,20 @@ fn read_http_head_ok(sock: usize) -> bool {
 /// send/recv trampolines, with WouldBlock handled via select. This
 /// lets one SOCKS handshake implementation serve redirected sockets
 /// (perform_tunnel / conversion) and TcpStream sockets (bridge).
-struct SyncSocket(usize);
+struct SyncSocket {
+    sock: usize,
+    deadline: std::time::Instant,
+}
+
+impl SyncSocket {
+    fn new(sock: usize) -> Self {
+        Self {
+            sock,
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_secs(HANDSHAKE_TIMEOUT_SEC as u64),
+        }
+    }
+}
 
 impl std::io::Read for SyncSocket {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -272,13 +404,25 @@ impl std::io::Read for SyncSocket {
             ));
         };
         loop {
-            if !w::socket_readable(self.0, HANDSHAKE_TIMEOUT_SEC) {
+            let now = std::time::Instant::now();
+            if now >= self.deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "handshake read deadline exceeded",
+                ));
+            }
+            let rem_ms = self
+                .deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, u32::MAX as u128) as u32;
+            if !w::socket_readable_ms(self.sock, rem_ms) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "select read timeout",
                 ));
             }
-            let n = unsafe { real(self.0, buf.as_mut_ptr(), buf.len() as i32, 0) };
+            let n = unsafe { real(self.sock, buf.as_mut_ptr(), buf.len() as i32, 0) };
             if n > 0 {
                 return Ok(n as usize);
             }
@@ -309,14 +453,14 @@ impl std::io::Write for SyncSocket {
             ));
         };
         loop {
-            let n = unsafe { real(self.0, buf.as_ptr(), buf.len() as i32, 0) };
+            let n = unsafe { real(self.sock, buf.as_ptr(), buf.len() as i32, 0) };
             if n > 0 {
                 return Ok(n as usize);
             }
             if n == w::SOCKET_ERROR {
                 let err = unsafe { w::WSAGetLastError() };
                 if err == w::WSAEWOULDBLOCK {
-                    if w::socket_writable(self.0, HANDSHAKE_TIMEOUT_SEC) {
+                    if w::socket_writable(self.sock, HANDSHAKE_TIMEOUT_SEC) {
                         continue;
                     }
                     return Err(std::io::Error::new(
@@ -344,7 +488,7 @@ impl std::io::Write for SyncSocket {
 fn perform_tunnel(sock: usize, pending: &PendingTunnel) -> bool {
     let p = proxy();
     if p.is_socks4 {
-        let mut stream = SyncSocket(sock);
+        let mut stream = SyncSocket::new(sock);
         return socks4_connect_io(&mut stream, p, &pending.ip, pending.port);
     }
     if p.is_socks5 {
@@ -352,7 +496,7 @@ fn perform_tunnel(sock: usize, pending: &PendingTunnel) -> bool {
         let Ok(addr) = pending.ip.parse::<IpAddr>() else {
             return false;
         };
-        let mut stream = SyncSocket(sock);
+        let mut stream = SyncSocket::new(sock);
         if !socks_auth_handshake_io(&mut stream, p) {
             return false;
         }
@@ -397,9 +541,8 @@ fn perform_tunnel(sock: usize, pending: &PendingTunnel) -> bool {
 }
 
 fn ensure_tunnel(sock: usize) -> bool {
-    // Fast path: nobody is waiting for a tunnel anywhere — skip the
-    // registry lock on the send/recv hot path entirely.
-    if PENDING_TUNNELS.load(Ordering::Relaxed) == 0 {
+    // Fast path: no socket has a pending, in-progress, or failed tunnel.
+    if PENDING_TUNNELS.load(Ordering::Acquire) == 0 {
         return true;
     }
 
@@ -423,7 +566,9 @@ fn ensure_tunnel(sock: usize) -> bool {
         if info.tunnelling {
             Claim::Wait(info.entry_id)
         } else if let Some(p) = info.pending.take() {
-            PENDING_TUNNELS.fetch_sub(1, Ordering::Relaxed);
+            // Keep PENDING_TUNNELS incremented while `tunnelling` is true so
+            // concurrent send/recv calls never slip past the fast path during
+            // the handshake (or after a failure).
             info.tunnelling = true;
             info.tunnel_failed = false;
             let snapshot = info.clone();
@@ -502,8 +647,12 @@ fn ensure_tunnel(sock: usize) -> bool {
         if let Some(map) = guard.as_mut() {
             if let Some(state) = map.get_mut(&sock) {
                 if state.entry_id == info.entry_id {
+                    let had = has_tunnel_state(state);
                     state.tunnelling = false;
                     state.tunnel_failed = !ok;
+                    if had && !has_tunnel_state(state) {
+                        PENDING_TUNNELS.fetch_sub(1, Ordering::Release);
+                    }
                 }
             }
         }
@@ -532,15 +681,21 @@ unsafe extern "system" fn my_connect_ex(
     let Some(real): Option<ConnectExFn> = trampoline(&REAL_CONNECTEX) else {
         return w::SOCKET_ERROR;
     };
-    if let Some(mut pending) = redirect_decision(s, name, name_len) {
-        if !send_buf.is_null() && send_bytes > 0 {
-            pending.presend =
-                unsafe { std::slice::from_raw_parts(send_buf, send_bytes as usize) }.to_vec();
-        }
-        log_redirect(s, &pending, "ConnectEx");
-        set_pending_tunnel(s, pending);
-        if let Some(proxy_addr) = PROXY_SOCKADDR.get() {
-            return real(
+    match redirect_decision(s, name, name_len) {
+        Redirect::Tunnel(mut pending) => {
+            let Some(proxy_addr) = proxy_addr_for(pending.family) else {
+                // Cannot happen: redirect_decision only returns Tunnel when an
+                // address exists. Keep the original destination, no pending.
+                return real(s, name, name_len, send_buf, send_bytes, bytes_sent, overlapped);
+            };
+            if !send_buf.is_null() && send_bytes > 0 {
+                pending.presend =
+                    unsafe { std::slice::from_raw_parts(send_buf, send_bytes as usize) }.to_vec();
+            }
+            let has_presend = !pending.presend.is_empty();
+            log_redirect(s, &pending, "ConnectEx");
+            set_pending_tunnel(s, pending);
+            let rc = real(
                 s,
                 proxy_addr.as_ptr(),
                 proxy_addr.len() as i32,
@@ -549,11 +704,33 @@ unsafe extern "system" fn my_connect_ex(
                 bytes_sent,
                 overlapped,
             );
+            if rc == 0 {
+                let err = unsafe { w::WSAGetLastError() };
+                if err != w::WSA_IO_PENDING {
+                    clear_pending_tunnel(s);
+                    unsafe { w::WSASetLastError(err) };
+                }
+                rc
+            } else if has_presend {
+                if ensure_tunnel(s) {
+                    if !bytes_sent.is_null() {
+                        unsafe { *bytes_sent = send_bytes };
+                    }
+                    1
+                } else {
+                    unsafe { w::WSASetLastError(w::WSAECONNREFUSED) };
+                    0
+                }
+            } else {
+                rc
+            }
         }
+        Redirect::Block => {
+            unsafe { w::WSASetLastError(w::WSAENETUNREACH) };
+            w::SOCKET_ERROR
+        }
+        Redirect::Direct => real(s, name, name_len, send_buf, send_bytes, bytes_sent, overlapped),
     }
-    real(
-        s, name, name_len, send_buf, send_bytes, bytes_sent, overlapped,
-    )
 }
 
 unsafe extern "system" fn my_wsa_ioctl(
@@ -586,10 +763,15 @@ unsafe extern "system" fn my_wsa_ioctl(
         s, code, in_buf, in_len, out_buf, out_len, bytes_ret, overlapped, completion,
     );
     if rc == 0 && is_query {
-        let real_ptr = unsafe { *(out_buf as *const usize) };
+        let real_ptr = unsafe { std::ptr::read_unaligned(out_buf as *const usize) };
         if real_ptr != 0 {
             REAL_CONNECTEX.store(real_ptr, Ordering::Relaxed);
-            unsafe { *(out_buf as *mut usize) = fnptr(my_connect_ex as ConnectExFn) as usize };
+            unsafe {
+                std::ptr::write_unaligned(
+                    out_buf as *mut usize,
+                    fnptr(my_connect_ex as ConnectExFn) as usize,
+                );
+            }
             if !CONNECTEX_SUBSTITUTED.swap(true, Ordering::SeqCst) {
                 log_line("[hook] ConnectEx substituted via WSAIoctl");
             }
@@ -616,6 +798,94 @@ unsafe extern "system" fn my_ioctlsocket(s: usize, cmd: u32, arg: *mut u32) -> i
     rc
 }
 
+#[repr(C)]
+struct OverlappedRaw {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: *mut c_void,
+}
+
+struct FakeHttp200Completion {
+    routine: unsafe extern "system" fn(u32, u32, *mut c_void, u32),
+    bytes: u32,
+    overlapped: *mut c_void,
+}
+
+unsafe extern "system" fn fake_http200_apc(param: usize) {
+    let completion = unsafe { Box::from_raw(param as *mut FakeHttp200Completion) };
+    (completion.routine)(
+        0,
+        completion.bytes,
+        completion.overlapped,
+        0,
+    );
+}
+
+/// Complete an overlapped WSARecv with the synthesized HTTP 200: copy into
+/// the first WSABUF, set `bytes_recvd`, then either queue the caller's
+/// completion routine as an APC (returns WSA_IO_PENDING) or signal the
+/// overlapped event and report immediate completion (return 0).
+///
+/// Note: callers using an IOCP (`hEvent == NULL` and `completion == NULL`)
+/// without `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` rely on Winsock posting a
+/// completion packet; we cannot retrieve the associated IOCP handle safely
+/// from user-mode Winsock, so IOCP callers only see the immediate return.
+unsafe fn complete_fake_http200_overlapped(
+    sock: usize,
+    buffers: *mut w::WSABUF,
+    bytes_recvd: *mut u32,
+    flags: *mut u32,
+    overlapped: *mut c_void,
+    completion: *mut c_void,
+) -> Option<i32> {
+    if buffers.is_null() || overlapped.is_null() {
+        return None;
+    }
+    let first = unsafe { &*buffers };
+    let n = deliver_fake_http200(sock, first.buf, first.len as usize, false)?;
+    if !bytes_recvd.is_null() {
+        unsafe { *bytes_recvd = n as u32 };
+    }
+    if !flags.is_null() {
+        unsafe { *flags = 0 };
+    }
+    // Overlapped WSARecv callers may pass bytes_recvd = NULL and read the
+    // result through WSAGetOverlappedResult (OVERLAPPED.InternalHigh).
+    unsafe {
+        let ov = &mut *(overlapped as *mut OverlappedRaw);
+        ov.internal = 0;
+        ov.internal_high = n;
+    }
+    let h_event = unsafe { (*(overlapped as *const OverlappedRaw)).h_event };
+    if n > 0 && !completion.is_null() {
+        let routine: unsafe extern "system" fn(u32, u32, *mut c_void, u32) =
+            unsafe { std::mem::transmute(completion) };
+        let entry = Box::into_raw(Box::new(FakeHttp200Completion {
+            routine,
+            bytes: n as u32,
+            overlapped,
+        }));
+        let queued = unsafe {
+            w::QueueUserAPC(fake_http200_apc, w::GetCurrentThread(), entry as usize)
+        };
+        if queued == 0 {
+            drop(unsafe { Box::from_raw(entry) });
+            if !h_event.is_null() {
+                unsafe { w::SetEvent(h_event) };
+            }
+            return Some(0);
+        }
+        unsafe { w::WSASetLastError(w::WSA_IO_PENDING) };
+        return Some(w::SOCKET_ERROR);
+    }
+    if !h_event.is_null() {
+        unsafe { w::SetEvent(h_event) };
+    }
+    Some(0)
+}
+
 unsafe extern "system" fn my_wsa_recv(
     s: usize,
     buffers: *mut w::WSABUF,
@@ -630,13 +900,25 @@ unsafe extern "system" fn my_wsa_recv(
         return w::SOCKET_ERROR;
     }
     // Same synthesized-200 delivery as my_recv, into the first buffer.
+    // Overlapped receives must also complete their event/completion
+    // notification, not just return 0 like a synchronous recv.
     if !buffers.is_null() && buffer_count > 0 {
-        let first = unsafe { &*buffers };
-        if let Some(n) = deliver_fake_http200(s, first.buf, first.len as usize) {
-            if !bytes_recvd.is_null() {
-                unsafe { *bytes_recvd = n as u32 };
+        if overlapped.is_null() {
+            let first = unsafe { &*buffers };
+            let peek = !flags.is_null() && unsafe { (*flags & 0x2) != 0 };
+            if let Some(n) = deliver_fake_http200(s, first.buf, first.len as usize, peek) {
+                if !bytes_recvd.is_null() {
+                    unsafe { *bytes_recvd = n as u32 };
+                }
+                if !peek && !flags.is_null() {
+                    unsafe { *flags = 0 };
+                }
+                return 0;
             }
-            return 0;
+        } else if let Some(rc) = unsafe {
+            complete_fake_http200_overlapped(s, buffers, bytes_recvd, flags, overlapped, completion)
+        } {
+            return rc;
         }
     }
     let Some(real): Option<WsaRecvFn> = trampoline(&REAL_WSA_RECV) else {
@@ -689,26 +971,39 @@ unsafe extern "system" fn my_connect(sock: usize, name: *const u8, name_len: i32
     let Some(real): Option<ConnectFn> = trampoline(&REAL_CONNECT) else {
         return w::SOCKET_ERROR;
     };
-    if let Some(pending) = redirect_decision(sock, name, name_len) {
-        if let Some(proxy_addr) = PROXY_SOCKADDR.get() {
+    match redirect_decision(sock, name, name_len) {
+        Redirect::Tunnel(pending) => {
+            let Some(proxy_addr) = proxy_addr_for(pending.family) else {
+                return real(sock, name, name_len);
+            };
             log_redirect(sock, &pending, "connect");
             // Mark pending BEFORE connecting: on an async (non-blocking)
             // socket connect() returns WSAEWOULDBLOCK at once and the
-            // caller only completes the connect later — the tunnel must
+            // caller only completes the connect later - the tunnel must
             // then happen lazily on first send/recv (ensure_tunnel).
             set_pending_tunnel(sock, pending);
             let rc = real(sock, proxy_addr.as_ptr(), proxy_addr.len() as i32);
             if rc == w::SOCKET_ERROR {
-                return rc; // async pending (or real failure): tunnel stays pending
+                let err = unsafe { w::WSAGetLastError() };
+                if err != w::WSAEWOULDBLOCK {
+                    clear_pending_tunnel(sock);
+                    unsafe { w::WSASetLastError(err) };
+                }
+                return rc;
             }
-            return if ensure_tunnel(sock) {
+            if ensure_tunnel(sock) {
                 0
             } else {
+                unsafe { w::WSASetLastError(w::WSAECONNREFUSED) };
                 w::SOCKET_ERROR
-            };
+            }
         }
+        Redirect::Block => {
+            unsafe { w::WSASetLastError(w::WSAENETUNREACH) };
+            w::SOCKET_ERROR
+        }
+        Redirect::Direct => real(sock, name, name_len),
     }
-    real(sock, name, name_len)
 }
 
 unsafe extern "system" fn my_wsa_connect(
@@ -718,68 +1013,55 @@ unsafe extern "system" fn my_wsa_connect(
     caller_data: *mut c_void,
     callee_data: *mut c_void,
     sqos: *mut c_void,
-    cqos: *mut c_void,
-    overlapped: *mut c_void,
+    gqos: *mut c_void,
 ) -> i32 {
     if logging_on() {
         log_line(&format!(
-            "[wsaconnect] pid={} sock={} dest={} overlapped={}",
+            "[wsaconnect] pid={} sock={} dest={}",
             w::GetCurrentProcessId(),
             sock,
             format_sockaddr(name, name_len),
-            !overlapped.is_null()
         ));
     }
     let Some(real): Option<WsaConnectFn> = trampoline(&REAL_WSA_CONNECT) else {
         return w::SOCKET_ERROR;
     };
-    if let Some(pending) = redirect_decision(sock, name, name_len) {
-        if let Some(proxy_addr) = PROXY_SOCKADDR.get() {
-            if overlapped.is_null() {
-                log_redirect(sock, &pending, "WSAConnect(sync)");
-                set_pending_tunnel(sock, pending);
-                let rc = real(
-                    sock,
-                    proxy_addr.as_ptr(),
-                    proxy_addr.len() as i32,
-                    caller_data,
-                    callee_data,
-                    sqos,
-                    cqos,
-                    overlapped,
-                );
-                if rc == w::SOCKET_ERROR {
-                    return rc;
-                }
-                return if ensure_tunnel(sock) {
-                    0
-                } else {
-                    w::SOCKET_ERROR
-                };
-            }
+    match redirect_decision(sock, name, name_len) {
+        Redirect::Tunnel(pending) => {
+            let Some(proxy_addr) = proxy_addr_for(pending.family) else {
+                return real(sock, name, name_len, caller_data, callee_data, sqos, gqos);
+            };
             log_redirect(sock, &pending, "WSAConnect");
             set_pending_tunnel(sock, pending);
-            return real(
+            let rc = real(
                 sock,
                 proxy_addr.as_ptr(),
                 proxy_addr.len() as i32,
                 caller_data,
                 callee_data,
                 sqos,
-                cqos,
-                overlapped,
+                gqos,
             );
+            if rc == w::SOCKET_ERROR {
+                let err = unsafe { w::WSAGetLastError() };
+                if err != w::WSAEWOULDBLOCK {
+                    clear_pending_tunnel(sock);
+                    unsafe { w::WSASetLastError(err) };
+                }
+                return rc;
+            }
+            if ensure_tunnel(sock) {
+                0
+            } else {
+                unsafe { w::WSASetLastError(w::WSAECONNREFUSED) };
+                w::SOCKET_ERROR
+            }
         }
+        Redirect::Block => {
+            unsafe { w::WSASetLastError(w::WSAENETUNREACH) };
+            w::SOCKET_ERROR
+        }
+        Redirect::Direct => real(sock, name, name_len, caller_data, callee_data, sqos, gqos),
     }
-    real(
-        sock,
-        name,
-        name_len,
-        caller_data,
-        callee_data,
-        sqos,
-        cqos,
-        overlapped,
-    )
 }
 

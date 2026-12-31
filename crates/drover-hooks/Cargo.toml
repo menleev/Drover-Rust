@@ -2,7 +2,7 @@
 name = "drover-hooks"
 version = "0.1.0"
 edition = "2021"
-description = "Shared MinHook-based interception core for Discord Drover carriers (version.dll / bcrypt.dll)"
+description = "Shared MinHook-based interception core for Discord Drover carriers (version.dll / CoreMessaging.dll)"
 
 [dependencies]
 drover-core = { path = "../drover-core" }

@@ -1,8 +1,8 @@
 # Discord Drover
 
-Заставляет Windows-Discord ходить через ваш HTTP/SOCKS5-прокси и разблокирует голосовой UDP на сетях с ограничениями. Без драйверов и системных изменений — только на уровне процесса. Перепись на Rust, проверено вживую на Electron Discord 1.0.9273 и Phoenix 2.0.101321 (x64).
+Заставляет Windows-Discord ходить через ваш HTTP/SOCKS5-прокси и разблокирует голосовой UDP на сетях с ограничениями. Без драйверов и системных изменений — работает только на уровне процесса. Перепись на Rust, проверено вживую на Electron Discord 1.0.9273/1.0.9274 и Phoenix 2.0.101321 (x64).
 
-## Быстрый старт (для тупых)
+## Быстрый старт
 
 **Обычный Discord (Stable):**
 
@@ -15,7 +15,7 @@
 
 1. Закрой Discord.
 2. Скопируй `CoreMessaging.dll`, `drover.ini` и `drover-packet.bin` в `%LOCALAPPDATA%\Discord\phoenix-<версия>\`. Укажи свой прокси в `drover.ini`. (Carrier `CoreMessaging.dll` грузится в main-процессе Phoenix при старте; обновления Discord его не затирают, потому что Discord не поставляет файл с таким именем.)
-4. Запусти `Discord.exe` как обычно. Всё.
+3. Запусти `Discord.exe` как обычно. Всё.
 
 Никакие лаунчеры и инжекторы не нужны. `drover-packet.bin` — пакетик для разблокировки войса: без него голос может не подключаться на сетях с ограничениями (если файл потеряется, программа сама пересоздаст дефолтный при запуске).
 
@@ -38,13 +38,14 @@
 proxy = socks5://127.0.0.1:2080
 ```
 
-Форматы `proxy`: `http://[login:pass@]host:port`, `socks5://host:port`, `socks4://[login@]host:port`, пусто = Direct-режим (без прокси, но с войс-трюком). HTTP-auth работает; SOCKS-auth работает для туннельного/bridge-трафика (сам флаг Chromium логин/пароль в socks5 не несёт). Значение в двойных кавычках читается буквально (например, пароль с `" ;"` внутри).
+Форматы `proxy`: `http://[login:pass@]host:port`, `socks5://host:port`, `socks4://[login@]host:port`, `socks4a://[login@]host:port`, пусто = Direct-режим (без прокси, но с войс-трюком). TLS-до-прокси (`https://`) отклоняется вместо тихого понижения до открытого HTTP. HTTP-auth работает; SOCKS-auth работает для туннельного/bridge-трафика (сам флаг Chromium логин/пароль в socks5 не несёт). Значение в двойных кавычках читается буквально (например, пароль с `" ;"` внутри).
 
 Удаление: закрыть Discord, удалить `version.dll`, `drover.ini`, `drover-packet.bin` из папок `app-*`. Для Phoenix удалить `CoreMessaging.dll`, `drover.ini`, `drover-packet.bin` из папки `phoenix-*`.
 
 ## Опции в drover.ini
 
 - `logs = true` — писать `drover-<pid>.log` рядом с `Discord.exe` (один на каждый процесс Discord), очищать при каждом запуске. Нет аргумента или `false` (по умолчанию) = логирование полностью выключено: ничего не пишется и не считается. Значение-путь (`logs = C:\path\file.log`) — лог в этот файл.
+- `on_proxy_error = block` — поведение, если `proxy` задан, но хост прокси не резолвится: `block` (по умолчанию) роняет соединение вместо утечки трафика напрямую; `direct` возвращает старое fail-open поведение.
 - `voice_packet_len = 74`, `voice_prefix_delay_ms = 50`, `voice_port_min = 19250`, `voice_port_max = 19600` — опциональная настройка префикса голосового UDP (размер первого пакета / задержка в мс / диапазон портов-триггеров); нужна только если обновление Discord изменит первый голосовой пакет или порты голосовых серверов.
 
 ## Как устроено
@@ -64,12 +65,11 @@ proxy = socks5://127.0.0.1:2080
 Нужны Rust (таргет MSVC) и Visual Studio 2022 Build Tools.
 
 ```powershell
-.\build.ps1 test -p drover-core           # юнит-тесты
-.\build.ps1 build --release -p drover-dll # -> target\release\version.dll
-.\build.ps1 build --release -p drover-coremsg    # Phoenix carrier CoreMessaging.dll
+.\build.ps1 test --workspace                                # юнит-тесты
+.\build.ps1 build --release -p drover-dll -p drover-coremsg # -> version.dll, CoreMessaging.dll
 ```
 
-CI (`.github/workflows/build.yml`) на каждый пуш/PR гоняет проверку форматирования, тесты и сборки, а по тегам `v*` публикует релиз: `version.dll`, `CoreMessaging.dll`, `drover.ini`, `drover-packet.bin` плюс архив `drover-<tag>.zip` со всеми четырьмя файлами.
+CI (`.github/workflows/build.yml`) на каждый пуш/PR гоняет проверку форматирования, clippy, тесты workspace, проверку экспортов и сборки, а по тегам `v*` публикует `drover-discord-stable-<tag>.zip`, `drover-discord-phoenix-<tag>.zip`, `drover-<tag>.zip` и `SHA256SUMS.txt`.
 
 ## Ограничения
 
@@ -79,4 +79,4 @@ CI (`.github/workflows/build.yml`) на каждый пуш/PR гоняет пр
 
 ## Структура
 
-`crates/drover-core` (прокси/конфиг/поиск папок) · `crates/drover-hooks` (общее ядро перехвата: сокетные туннели, env/cmdline-хуки, войс-UDP-триггер, посадка деплоя только в свои папки, наследование proxy-env для updater'а) · carrier'ы: `crates/drover-dll` (`version.dll`, Electron), `crates/drover-coremsg` (`CoreMessaging.dll`, Phoenix main) · `third_party/minhook` (вендорная библиотека хуков, собирается через cc) · `dist/` (релизные файлы: сэмпл ini + пакет)
+`crates/drover-core` (прокси/конфиг/поиск папок) · `crates/drover-hooks` (общее ядро перехвата: сокетные туннели, env/cmdline-хуки, войс-UDP-триггер, посадка деплоя только в свои папки, наследование proxy-env для updater'а) · carrier'ы: `crates/drover-dll` (`version.dll`, Electron), `crates/drover-coremsg` (`CoreMessaging.dll`, Phoenix main) · `third_party/minhook` (вендорная библиотека хуков, собирается через cc) · `dist/` (сэмпл `drover.ini` + `drover-packet.bin`)

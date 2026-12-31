@@ -60,10 +60,11 @@ fn system_exports() -> Option<Vec<String>> {
         ));
     }
     let rva_to_off = |rva: u32| -> Option<usize> {
-        for &(vaddr, vsize, raw_ptr, raw_size) in &sections {
-            let span = vsize.max(raw_size);
-            if rva >= vaddr && rva < vaddr.saturating_add(span) {
-                return Some((raw_ptr + (rva - vaddr)) as usize);
+        for &(vaddr, _vsize, raw_ptr, raw_size) in &sections {
+            let delta = rva.checked_sub(vaddr)?;
+            if delta < raw_size {
+                let off = raw_ptr.checked_add(delta)? as usize;
+                return (off < bytes.len()).then_some(off);
             }
         }
         None
@@ -131,7 +132,7 @@ fn main() {
     out.push_str(
         "macro_rules! coremsg_fwd {\n\
          ($name:ident, $index:expr) => {\n\
-         #[no_mangle] pub extern \"system\" fn $name(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize, a11: usize) -> i32 { crate::call_coremsg_real($index, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) }\n\
+         #[no_mangle] pub extern \"system\" fn $name(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize, a9: usize, a10: usize, a11: usize) -> usize { crate::call_coremsg_real($index, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) }\n\
          };\n\
          }\n",
     );
@@ -141,4 +142,18 @@ fn main() {
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("forwards.rs"), out).expect("write forwards.rs");
+
+    // Emit a module definition file restricting the DLL export table strictly
+    // to CoreMessaging exports (hides DllMain from the export directory).
+    let mut def = String::from("LIBRARY \"CoreMessaging\"\nEXPORTS\n");
+    for (i, name) in names.iter().enumerate() {
+        if matches!(name.as_str(), "DllCanUnloadNow" | "DllGetClassObject") {
+            def.push_str(&format!("    {name} PRIVATE\n"));
+        } else {
+            def.push_str(&format!("    {name} @{}\n", i + 1));
+        }
+    }
+    let def_path = out_dir.join("coremsg.def");
+    std::fs::write(&def_path, def).expect("write coremsg.def");
+    println!("cargo:rustc-cdylib-link-arg=/DEF:{}", def_path.display());
 }

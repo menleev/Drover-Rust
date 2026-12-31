@@ -17,8 +17,10 @@ pub struct ProxyValue {
     pub port: u16,
     pub is_http: bool,
     pub is_socks5: bool,
-    /// SOCKS4/SOCKS4a upstream (IPv4 destinations only, userid auth).
+    /// SOCKS4/SOCKS4a upstream (userid auth; SOCKS4a forwards hostnames).
     pub is_socks4: bool,
+    /// True specifically for `socks4a://` (remote DNS via `0.0.0.1`).
+    pub is_socks4a: bool,
     pub is_auth: bool,
 }
 
@@ -36,7 +38,7 @@ impl ProxyValue {
             None => ("", s),
         };
         let mut scheme = scheme_raw.trim().to_ascii_lowercase();
-        if scheme.is_empty() || scheme == "https" {
+        if scheme.is_empty() {
             scheme = "http".to_string();
         }
 
@@ -56,8 +58,8 @@ impl ProxyValue {
             None => (String::new(), String::new()),
         };
 
-        // Host and port (ignore any trailing /path component).
-        let hostport = hostport.split('/').next().unwrap_or(hostport);
+        // Host and port (ignore any trailing /path, ?query, or #fragment).
+        let hostport = hostport.split(['/', '?', '#']).next().unwrap_or(hostport);
         let (host, host_is_ipv6, port_str) = if let Some(stripped) = hostport.strip_prefix('[') {
             match stripped.find(']') {
                 Some(end) => {
@@ -118,6 +120,7 @@ impl ProxyValue {
         out.is_http = scheme == "http";
         out.is_socks5 = scheme == "socks5";
         out.is_socks4 = scheme == "socks4" || scheme == "socks4a";
+        out.is_socks4a = scheme == "socks4a";
         // Login-only credentials are valid (empty password); the
         // percent-decoded forms below are what auth mechanisms use.
         out.is_auth = !login.is_empty();
@@ -213,7 +216,9 @@ impl ProxyValue {
         if !self.specified {
             return String::new();
         }
-        let mut s = String::from(if self.is_socks4 {
+        let mut s = String::from(if self.is_socks4a {
+            "socks4a://"
+        } else if self.is_socks4 {
             "socks4://"
         } else {
             "socks5://"
@@ -306,8 +311,9 @@ mod tests {
 
         let p = ProxyValue::parse("127.0.0.1:1080");
         assert!(p.is_http);
-        let p = ProxyValue::parse("https://127.0.0.1:1080");
-        assert!(p.is_http);
+        // TLS-to-proxy (https://) is not implemented; reject instead of
+        // silently downgrading to plaintext HTTP and leaking credentials.
+        assert!(!ProxyValue::parse("https://127.0.0.1:1080").specified);
     }
 
     #[test]
@@ -322,6 +328,10 @@ mod tests {
     fn port_zero_and_trailing_path() {
         assert!(!ProxyValue::parse("http://127.0.0.1:0").specified);
         let p = ProxyValue::parse("http://127.0.0.1:1080/some/path");
+        assert!(p.specified);
+        assert_eq!(p.port, 1080);
+        assert_eq!(p.host, "127.0.0.1");
+        let p = ProxyValue::parse("http://127.0.0.1:1080?x=1#frag");
         assert!(p.specified);
         assert_eq!(p.port, 1080);
         assert_eq!(p.host, "127.0.0.1");
@@ -375,7 +385,8 @@ mod tests {
         assert!(p.specified && p.is_socks4 && !p.is_socks5);
         assert_eq!(p.format_socks_env(), "socks4://127.0.0.1:1080");
         let p = ProxyValue::parse("socks4a://user@127.0.0.1:1080");
-        assert!(p.is_socks4 && p.is_auth);
+        assert!(p.is_socks4 && p.is_socks4a && p.is_auth);
+        assert_eq!(p.format_socks_env(), "socks4a://user:@127.0.0.1:1080");
         // Unknown schemes are rejected (direct mode) instead of
         // parsing as specified-but-untunnelable.
         assert!(!ProxyValue::parse("ftp://127.0.0.1:2121").specified);

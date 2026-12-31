@@ -10,6 +10,10 @@ fn register_socket(sock: usize, sock_type: i32, protocol: i32) {
     register_socket_ex(sock, sock_type, protocol);
 }
 
+fn has_tunnel_state(info: &SocketInfo) -> bool {
+    info.pending.is_some() || info.tunnelling || info.tunnel_failed
+}
+
 fn register_socket_ex(sock: usize, sock_type: i32, protocol: i32) {
     if sock == w::INVALID_SOCKET || sock == 0 {
         return;
@@ -18,6 +22,7 @@ fn register_socket_ex(sock: usize, sock_type: i32, protocol: i32) {
         is_tcp: sock_type == w::SOCK_STREAM && (protocol == w::IPPROTO_TCP || protocol == 0),
         is_udp: sock_type == w::SOCK_DGRAM && (protocol == w::IPPROTO_UDP || protocol == 0),
         has_sent: false,
+        to_proxy: false,
         nonblocking: false,
         pending: None,
         tunnelling: false,
@@ -33,8 +38,8 @@ fn register_socket_ex(sock: usize, sock_type: i32, protocol: i32) {
     // into host code.
     if let Some(map) = guard.as_mut() {
         if let Some(old) = map.insert(sock, info) {
-            if old.pending.is_some() {
-                PENDING_TUNNELS.fetch_sub(1, Ordering::Relaxed);
+            if has_tunnel_state(&old) {
+                PENDING_TUNNELS.fetch_sub(1, Ordering::Release);
             }
         }
     }
@@ -44,8 +49,8 @@ fn unregister_socket(sock: usize) {
     let mut guard = registry();
     if let Some(map) = guard.as_mut() {
         if let Some(old) = map.remove(&sock) {
-            if old.pending.is_some() {
-                PENDING_TUNNELS.fetch_sub(1, Ordering::Relaxed);
+            if has_tunnel_state(&old) {
+                PENDING_TUNNELS.fetch_sub(1, Ordering::Release);
             }
         }
     }
@@ -94,6 +99,17 @@ fn set_socket_nonblocking_record(sock: usize, on: bool) {
     }
 }
 
+/// Records whether the socket's current connect target is the proxy itself
+/// (only such sockets are allowed to carry Proxy-Authorization).
+fn set_socket_to_proxy(sock: usize, on: bool) {
+    let mut guard = registry();
+    if let Some(map) = guard.as_mut() {
+        if let Some(info) = map.get_mut(&sock) {
+            info.to_proxy = on;
+        }
+    }
+}
+
 fn set_fake_remaining(sock: usize, value: usize) {
     let mut guard = registry();
     if let Some(map) = guard.as_mut() {
@@ -103,15 +119,29 @@ fn set_fake_remaining(sock: usize, value: usize) {
     }
 }
 
+fn clear_pending_tunnel(sock: usize) {
+    let mut guard = registry();
+    if let Some(map) = guard.as_mut() {
+        if let Some(info) = map.get_mut(&sock) {
+            let had = has_tunnel_state(info);
+            info.pending = None;
+            if had && !has_tunnel_state(info) {
+                PENDING_TUNNELS.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+}
+
 fn set_pending_tunnel(sock: usize, pending: PendingTunnel) {
     let mut guard = registry();
     if let Some(map) = guard.as_mut() {
         if let Some(info) = map.get_mut(&sock) {
-            if info.pending.is_none() {
-                PENDING_TUNNELS.fetch_add(1, Ordering::Relaxed);
-            }
+            let had = has_tunnel_state(info);
             info.pending = Some(pending);
             info.tunnel_failed = false;
+            if !had {
+                PENDING_TUNNELS.fetch_add(1, Ordering::Release);
+            }
             return;
         }
     }
@@ -123,6 +153,7 @@ fn set_pending_tunnel(sock: usize, pending: PendingTunnel) {
                 is_tcp: true,
                 is_udp: false,
                 has_sent: false,
+                to_proxy: false,
                 nonblocking: false,
                 pending: Some(pending),
                 tunnelling: false,
@@ -131,7 +162,7 @@ fn set_pending_tunnel(sock: usize, pending: PendingTunnel) {
                 entry_id: NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
             },
         );
-        PENDING_TUNNELS.fetch_add(1, Ordering::Relaxed);
+        PENDING_TUNNELS.fetch_add(1, Ordering::Release);
     }
 }
 

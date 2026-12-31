@@ -1,7 +1,6 @@
 //! Shared logic for Discord Drover: proxy URL parsing, `drover.ini`,
-//! and Discord installation discovery. Used by both the injected DLL
-//! and the installer GUI. Pure std (plus raw Win32 FFI for the registry
-//! and Toolhelp snapshots) so this crate stays dependency-free.
+//! Discord installation discovery, SOCKS4/4a/5 handshakes, and the
+//! loopback HTTP→SOCKS bridge. Pure std so this crate stays dependency-free.
 
 pub mod bridge;
 pub mod config;
